@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import decimal
 import io
 import json
+import logging
 import os
 import random
 import re
@@ -385,6 +387,57 @@ def test_logging_various_primitives(stdout, service_name, message):
     # THEN it should raise no serialization/deserialization error
     logger.info(message)
     json.loads(stdout.getvalue())
+
+
+def parse_strict_json(log_line: str) -> dict:
+    # json.loads accepts NaN, Infinity and -Infinity by default, but they are not valid JSON (RFC 8259)
+    def reject_constant(constant: str):
+        raise ValueError(f"log line is not valid JSON, it contains {constant}")
+
+    return json.loads(log_line, parse_constant=reject_constant)
+
+
+def test_log_non_finite_floats_as_strings(stdout, service_name):
+    # GIVEN a logger with default settings
+    logger = Logger(service=service_name, stream=stdout)
+
+    # WHEN logging NaN and infinite floats in the message and in extra keys
+    logger.info(
+        {"avg": float("nan"), "values": [float("inf"), 1.5], float("nan"): "nan key"},
+        extra={"max_latency": float("inf"), "min_latency": float("-inf")},
+    )
+
+    # THEN the log line is valid JSON and the values are written as strings
+    log = parse_strict_json(stdout.getvalue())
+    assert log["message"] == {"avg": "NaN", "values": ["Infinity", 1.5], "NaN": "nan key"}
+    assert log["max_latency"] == "Infinity"
+    assert log["min_latency"] == "-Infinity"
+
+
+def test_log_non_finite_float_from_json_default(stdout, service_name):
+    # GIVEN a logger with a json_default that returns a float
+    logger = Logger(service=service_name, stream=stdout, json_default=float)
+
+    # WHEN logging a value that json_default turns into NaN
+    logger.info({"amount": decimal.Decimal("NaN")})
+
+    # THEN the log line is valid JSON and the value is written as a string
+    log = parse_strict_json(stdout.getvalue())
+    assert log["message"] == {"amount": "NaN"}
+
+
+def test_log_circular_reference_with_non_finite_float(stdout, service_name, monkeypatch):
+    # GIVEN a logger with default settings, and logging errors that are not printed to stderr
+    monkeypatch.setattr(logging, "raiseExceptions", False)
+    logger = Logger(service=service_name, stream=stdout)
+    message = {"avg": float("nan")}
+    message["self"] = message
+
+    # WHEN logging a message that has a NaN and a circular reference
+    logger.info(message)
+
+    # THEN the logging error is handled by logging as before, and the call does not raise
+    assert stdout.getvalue() == ""
 
 
 def test_log_formatting(stdout, service_name):

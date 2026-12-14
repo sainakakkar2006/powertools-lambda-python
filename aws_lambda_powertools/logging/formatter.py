@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import math
 import os
 import time
 import traceback
@@ -20,6 +21,31 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
 
     from aws_lambda_powertools.logging.types import LogRecord, LogStackTrace
+
+
+def _non_finite_float_to_str(value: Any) -> Any:
+    """Return NaN and infinite floats as the text json.dumps writes for them, and any other value unchanged"""
+    if not isinstance(value, float) or math.isfinite(value):
+        return value
+    if math.isnan(value):
+        return "NaN"
+    return "Infinity" if value > 0 else "-Infinity"
+
+
+def _replace_non_finite_floats(value: Any, _parents: frozenset[int] = frozenset()) -> Any:
+    """Return a copy of `value` where NaN and infinite floats are strings, since JSON has no literal for them"""
+    if not isinstance(value, (dict, list, tuple)):
+        return _non_finite_float_to_str(value)
+
+    # A circular reference is left as is, so json.dumps still reports it the same way
+    if id(value) in _parents:
+        return value
+    parents = _parents | {id(value)}
+
+    if isinstance(value, dict):
+        return {_non_finite_float_to_str(key): _replace_non_finite_floats(item, parents) for key, item in value.items()}
+    return [_replace_non_finite_floats(item, parents) for item in value]
+
 
 RESERVED_LOG_ATTRS = (
     "name",
@@ -157,12 +183,14 @@ class LambdaPowertoolsFormatter(BasePowertoolsFormatter):
         self.json_indent = (
             constants.PRETTY_INDENT if powertools_dev_is_set() else constants.COMPACT_INDENT
         )  # indented json serialization when in AWS SAM Local
+        self._uses_default_json_serializer = json_serializer is None
         self.json_serializer = json_serializer or partial(
             json.dumps,
-            default=self.json_default,
+            default=lambda obj: _replace_non_finite_floats(self.json_default(obj)),
             separators=(",", ":"),
             indent=self.json_indent,
             ensure_ascii=False,  # see #3474
+            allow_nan=False,  # NaN and Infinity are not valid JSON, see serialize()
         )
 
         self.datefmt = datefmt
@@ -188,7 +216,13 @@ class LambdaPowertoolsFormatter(BasePowertoolsFormatter):
 
     def serialize(self, log: LogRecord) -> str:
         """Serialize structured log dict to JSON str"""
-        return self.json_serializer(log)
+        try:
+            return self.json_serializer(log)
+        except ValueError:
+            if not self._uses_default_json_serializer:
+                raise
+            # The default serializer refuses NaN and Infinity, so write them as strings and try again
+            return self.json_serializer(_replace_non_finite_floats(log))
 
     def format(self, record: logging.LogRecord) -> str:  # noqa: A003
         """Format logging record as structured JSON str"""
